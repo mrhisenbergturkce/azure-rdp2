@@ -1,20 +1,18 @@
+rdp.yml
+Скопировать всё
 name: AZURE RDP WITH IDP
 
 on:
   workflow_dispatch:
-    inputs:
-      golgin_version:
-        description: 'GoLogin version (latest / N)'
-        required: false
-        default: 'latest'
 
 env:
   GOLOGIN_PORT: "45697"
+  APPS_DIR: 'C:\Apps'
 
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 350   # GitHub останавливает job на hosted-раннере через 6 часов
 
     steps:
       # ──────────────────────────────────────────────
@@ -152,153 +150,80 @@ jobs:
           Write-Host "RDP connectivity OK."
 
       # ──────────────────────────────────────────────
-      # 5. Install GoLogin  (get.gologin.com — публичная ссылка)
+      # 5. Общая папка: доступна и раннеру, и RDP-пользователю
+      # ──────────────────────────────────────────────
+      - name: Prepare Shared Apps Folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:APPS_DIR -Force | Out-Null
+          # S-1-5-32-545 = группа Users, право Modify (нужно для автообновлений)
+          icacls $env:APPS_DIR /grant "*S-1-5-32-545:(OI)(CI)M"
+
+      # ──────────────────────────────────────────────
+      # 6. GoLogin (NSIS: тихая установка — /S, папка — /D= последним и без кавычек)
       # ──────────────────────────────────────────────
       - name: Install GoLogin
         shell: pwsh
-        env:
-          GOLOGIN_VERSION: ${{ inputs.golgin_version || 'latest' }}
+        continue-on-error: true
+        timeout-minutes: 20
         run: |
           $ErrorActionPreference = 'Stop'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $setup = "$env:TEMP\gologin_setup.exe"
 
-          $ver = $env:GOLOGIN_VERSION
-          $out = "$env:TEMP\gologin_setup.exe"
+          Invoke-WebRequest -Uri "https://dl.gologin.com/gologin.exe" -OutFile $setup `
+                            -MaximumRetryCount 3 -RetryIntervalSec 10
+          Write-Host "Downloaded $([math]::Round((Get-Item $setup).Length/1MB,1)) MB"
 
-          # ── Кандидаты по порядку ──────────────────────────────
-          $candidates = @(
-            "https://get.gologin.com/win32_x64/?version=$ver",
-            "https://get.gologin.com/win32_x64/"
-          )
-
-          $downloaded = $false
-          foreach ($url in $candidates) {
-            Write-Host "Trying: $url"
-            try {
-              Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing `
-                                -MaximumRetryCount 3 -RetryIntervalSec 10
-              $size = (Get-Item $out).Length
-              Write-Host "Downloaded $([math]::Round($size/1MB,1)) MB from $url"
-              if ($size -gt 10MB) { $downloaded = $true; break }
-            } catch {
-              Write-Warning "Failed: $($_.Exception.Message)"
-            }
-          }
-
-          if (-not $downloaded) {
-            Write-Error "All download URLs failed."
-            exit 1
-          }
-
-          # Проверка, что это PE, а не HTML/JSON-заглушка
-          $bytes = [System.IO.File]::ReadAllBytes($out)[0..1]
-          $magic = [System.Text.Encoding]::ASCII.GetString($bytes)
-          if ($magic -ne 'MZ') {
-            Write-Error "Downloaded file is not an executable (magic: '$magic')."
-            exit 1
-          }
-
-          Write-Host "Installing GoLogin..."
-          $p = Start-Process -FilePath $out -ArgumentList "/CURRENTUSER" -PassThru -Wait
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$env:APPS_DIR\GoLogin" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill($true); throw "GoLogin installer timed out." }
           Write-Host "Installer exit code: $($p.ExitCode)"
 
-      # ──────────────────────────────────────────────
-      # 6. Locate GoLogin and Launch
-      # ──────────────────────────────────────────────
-      - name: Locate GoLogin and Launch
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -Path $env:APPS_DIR -Filter "GoLogin.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "GoLogin.exe not found in $env:APPS_DIR" }
 
-          $paths = @(
-            "$env:LOCALAPPDATA\GoLogin\GoLogin.exe",
-            "$env:LOCALAPPDATA\Programs\GoLogin\GoLogin.exe",
-            "C:\Program Files\GoLogin\GoLogin.exe"
-          )
-
-          $exe = $null
-          foreach ($p in $paths) {
-            if (Test-Path $p) { $exe = $p; break }
+          # Ярлыки для всех пользователей: рабочий стол + автозапуск при входе
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($dir in 'CommonDesktopDirectory', 'CommonStartup') {
+            $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($dir)) 'GoLogin.lnk'))
+            $lnk.TargetPath = $exe.FullName
+            $lnk.WorkingDirectory = $exe.DirectoryName
+            $lnk.Arguments = "--remote-debugging-port=$env:GOLOGIN_PORT"
+            $lnk.Save()
           }
 
-          # Fallback — поиск по диску
-          if (-not $exe) {
-            Write-Host "Not found in common paths, searching..."
-            $found = Get-ChildItem -Path "C:\" -Filter "GoLogin.exe" -Recurse `
-                     -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($found) { $exe = $found.FullName }
-          }
-
-          if (-not $exe) {
-            Write-Error "GoLogin.exe not found."
-            exit 1
-          }
-
-          Write-Host "GoLogin found: $exe"
-          echo "GOLLOGIN_EXE=$exe" >> $env:GITHUB_ENV
-
-          # Запуск (не блокирует)
-          Start-Process -FilePath $exe -ArgumentList "--remote-debugging-port=$env:GOLLOGIN_PORT"
-          Write-Host "GoLogin launched."
+          echo "GOLOGIN_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
 
       # ──────────────────────────────────────────────
-      # 7. Install Telegram Desktop
+      # 7. Telegram Desktop (официальная portable-сборка, установщик не нужен)
       # ──────────────────────────────────────────────
       - name: Install Telegram Desktop
         shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 10
         run: |
           $ErrorActionPreference = 'Stop'
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $zip = "$env:TEMP\telegram.zip"
 
-          $setup = "$env:TEMP\TelegramSetup.exe"
-          $url   = "https://telegram.org/dt/installer"
-
-          Write-Host "Downloading Telegram Desktop..."
-          Invoke-WebRequest -Uri $url -OutFile $setup -UseBasicParsing `
+          Invoke-WebRequest -Uri "https://telegram.org/dl/desktop/win64_portable" -OutFile $zip `
                             -MaximumRetryCount 3 -RetryIntervalSec 10
+          Write-Host "Downloaded $([math]::Round((Get-Item $zip).Length/1MB,1)) MB"
+          Expand-Archive -Path $zip -DestinationPath $env:APPS_DIR -Force
 
-          $size = (Get-Item $setup).Length
-          Write-Host "Downloaded $([math]::Round($size/1MB,1)) MB"
+          $exe = "$env:APPS_DIR\Telegram\Telegram.exe"
+          if (-not (Test-Path $exe)) { throw "Telegram.exe not found: $exe" }
 
-          # Проверка PE
-          $magic = [System.Text.Encoding]::ASCII.GetString(
-            [System.IO.File]::ReadAllBytes($setup)[0..1])
-          if ($magic -ne 'MZ') {
-            Write-Error "TelegramSetup is not an executable (magic: '$magic')."
-            exit 1
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($dir in 'CommonDesktopDirectory', 'CommonStartup') {
+            $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath($dir)) 'Telegram.lnk'))
+            $lnk.TargetPath = $exe
+            $lnk.WorkingDirectory = Split-Path $exe
+            $lnk.Save()
           }
 
-          Write-Host "Installing Telegram Desktop..."
-          $p = Start-Process -FilePath $setup -ArgumentList "/S" -PassThru -Wait
-          Write-Host "Installer exit code: $($p.ExitCode)"
+          echo "TELEGRAM_EXE=$exe" >> $env:GITHUB_ENV
 
       # ──────────────────────────────────────────────
-      # 8. Launch Telegram
-      # ──────────────────────────────────────────────
-      - name: Launch Telegram
-        shell: pwsh
-        run: |
-          $paths = @(
-            "$env:LOCALAPPDATA\Telegram Desktop\Telegram.exe",
-            "C:\Program Files\Telegram Desktop\Telegram.exe"
-          )
-
-          $exe = $null
-          foreach ($p in $paths) {
-            if (Test-Path $p) { $exe = $p; break }
-          }
-
-          if ($exe) {
-            Write-Host "Telegram found: $exe"
-            echo "TELEGRAM_EXE=$exe" >> $env:GITHUB_ENV
-            Start-Process -FilePath $exe
-            Write-Host "Telegram launched."
-          } else {
-            Write-Warning "Telegram.exe not found — установи вручную при RDP-подключении."
-          }
-
-      # ──────────────────────────────────────────────
-      # 9. Keep-alive loop
+      # 8. Keep-alive loop
       # ──────────────────────────────────────────────
       - name: Maintain Connection
         shell: pwsh
@@ -311,11 +236,21 @@ jobs:
 
           Write-Host "`n=== INSTALLED APPLICATIONS ==="
           Write-Host "Tailscale:  Connected"
-          Write-Host "GoLogin:    $env:GOLLOGIN_EXE"
-          Write-Host "Telegram:   $env:TELEGRAM_EXE"
+          Write-Host "GoLogin:    $($env:GOLOGIN_EXE ?? 'NOT INSTALLED')"
+          Write-Host "Telegram:   $($env:TELEGRAM_EXE ?? 'NOT INSTALLED')"
           Write-Host "============================`n"
 
           while ($true) {
-            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active - Ctrl+C to terminate"
+            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active - cancel the workflow to terminate"
             Start-Sleep -Seconds 300
           }
+
+      # ──────────────────────────────────────────────
+      # 9. Cleanup (если workflow отменён вручную)
+      # ──────────────────────────────────────────────
+      - name: Teardown
+        shell: pwsh
+        if: always()
+        run: |
+          Get-Process GoLogin, Telegram -ErrorAction SilentlyContinue | Stop-Process -Force
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout
