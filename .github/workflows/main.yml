@@ -4,17 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       golgin_version:
-        description: 'GoLogin version (e.g. latest)'
-        required: false
-        default: 'latest'
-      telegram_version:
-        description: 'Telegram portable version tag'
+        description: 'GoLogin version (latest / N)'
         required: false
         default: 'latest'
 
 env:
-  GOLLOGIN_DIR: "C:\\GoLogin"
-  GOLLOGIN_PORT: "45697"
+  GOLOGIN_PORT: "45697"
 
 jobs:
   secure-rdp:
@@ -157,123 +152,153 @@ jobs:
           Write-Host "RDP connectivity OK."
 
       # ──────────────────────────────────────────────
-      # 5. Install GoLogin (Orbita browser)
+      # 5. Install GoLogin  (get.gologin.com — публичная ссылка)
       # ──────────────────────────────────────────────
       - name: Install GoLogin
         shell: pwsh
+        env:
+          GOLOGIN_VERSION: ${{ inputs.golgin_version || 'latest' }}
         run: |
-          $gologinUrl = "https://api.gologin.com/download/web"
-          $gologinPath = "$env:TEMP\gologin.exe"
-
-          Write-Host "Downloading GoLogin..."
+          $ErrorActionPreference = 'Stop'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          Invoke-WebRequest -Uri $gologinUrl -OutFile $gologinPath -UseBasicParsing
 
-          Write-Host "Installing GoLogin (silent)..."
-          $installer = Get-Item $gologinPath
-          Start-Process -FilePath $installer.FullName -ArgumentList "/SOLID" -Wait -NoNewWindow
+          $ver = $env:GOLOGIN_VERSION
+          $out = "$env:TEMP\gologin_setup.exe"
 
-          # If it's an MSI-style or portable, handle differently
-          if (-not (Test-Path "C:\Program Files\GoLogin\GoLogin.exe") ) {
-            # Try alternate path after portable extraction
-            $altPath = Get-ChildItem -Path "C:\Users\$env:USERNAME\AppData\Local\GoLogin" -Filter "GoLogin.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($altPath) {
-              Write-Host "GoLogin found at: $($altPath.FullName)"
+          # ── Кандидаты по порядку ──────────────────────────────
+          $candidates = @(
+            "https://get.gologin.com/win32_x64/?version=$ver",
+            "https://get.gologin.com/win32_x64/"
+          )
+
+          $downloaded = $false
+          foreach ($url in $candidates) {
+            Write-Host "Trying: $url"
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing `
+                                -MaximumRetryCount 3 -RetryIntervalSec 10
+              $size = (Get-Item $out).Length
+              Write-Host "Downloaded $([math]::Round($size/1MB,1)) MB from $url"
+              if ($size -gt 10MB) { $downloaded = $true; break }
+            } catch {
+              Write-Warning "Failed: $($_.Exception.Message)"
             }
           }
 
-          Remove-Item $gologinPath -Force -ErrorAction SilentlyContinue
-          Write-Host "GoLogin installed successfully."
-
-      - name: Configure GoLogin
-        shell: pwsh
-        run: |
-          # Create GoLogin data directory for profiles
-          $dataDir = "$env:LOCALAPPDATA\GoLogin"
-          if (-not (Test-Path $dataDir)) {
-            New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          if (-not $downloaded) {
+            Write-Error "All download URLs failed."
+            exit 1
           }
 
-          # Allow GoLogin to listen on custom port for API access
-          $configFile = "$dataDir\config.json"
-          if (-not (Test-Path $configFile)) {
-            '{}' | Out-File -FilePath $configFile -Encoding UTF8
+          # Проверка, что это PE, а не HTML/JSON-заглушка
+          $bytes = [System.IO.File]::ReadAllBytes($out)[0..1]
+          $magic = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($magic -ne 'MZ') {
+            Write-Error "Downloaded file is not an executable (magic: '$magic')."
+            exit 1
           }
 
-          echo "GOLLOGIN_DIR=$dataDir" >> $env:GITHUB_ENV
-          Write-Host "GoLogin data dir: $dataDir"
+          Write-Host "Installing GoLogin..."
+          $p = Start-Process -FilePath $out -ArgumentList "/CURRENTUSER" -PassThru -Wait
+          Write-Host "Installer exit code: $($p.ExitCode)"
 
-      - name: Launch GoLogin
+      # ──────────────────────────────────────────────
+      # 6. Locate GoLogin and Launch
+      # ──────────────────────────────────────────────
+      - name: Locate GoLogin and Launch
         shell: pwsh
         run: |
-          $gologinExe = @(
-            "C:\Program Files\GoLogin\GoLogin.exe",
+          $ErrorActionPreference = 'Stop'
+
+          $paths = @(
             "$env:LOCALAPPDATA\GoLogin\GoLogin.exe",
-            "$env:LOCALAPPDATA\Programs\GoLogin\GoLogin.exe"
+            "$env:LOCALAPPDATA\Programs\GoLogin\GoLogin.exe",
+            "C:\Program Files\GoLogin\GoLogin.exe"
           )
 
           $exe = $null
-          foreach ($path in $gologinExe) {
-            if (Test-Path $path) { $exe = $path; break }
+          foreach ($p in $paths) {
+            if (Test-Path $p) { $exe = $p; break }
           }
 
-          if ($exe) {
-            Write-Host "Starting GoLogin from: $exe"
-            Start-Process -FilePath $exe -ArgumentList "--remote-debugging-port=$env:GOLLOGIN_PORT" -NoNewWindow
-            Start-Sleep -Seconds 5
-          } else {
-            Write-Warning "GoLogin.exe not found in common paths."
+          # Fallback — поиск по диску
+          if (-not $exe) {
+            Write-Host "Not found in common paths, searching..."
+            $found = Get-ChildItem -Path "C:\" -Filter "GoLogin.exe" -Recurse `
+                     -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $exe = $found.FullName }
           }
+
+          if (-not $exe) {
+            Write-Error "GoLogin.exe not found."
+            exit 1
+          }
+
+          Write-Host "GoLogin found: $exe"
+          echo "GOLLOGIN_EXE=$exe" >> $env:GITHUB_ENV
+
+          # Запуск (не блокирует)
+          Start-Process -FilePath $exe -ArgumentList "--remote-debugging-port=$env:GOLLOGIN_PORT"
+          Write-Host "GoLogin launched."
 
       # ──────────────────────────────────────────────
-      # 6. Install Telegram (Windows Desktop)
+      # 7. Install Telegram Desktop
       # ──────────────────────────────────────────────
       - name: Install Telegram Desktop
         shell: pwsh
         run: |
-          Write-Host "Downloading Telegram Desktop..."
-          $apiUrl = "https://api.github.com/repos/tdesktop/Telegram/releases/latest"
-          $headers = @{ "Accept" = "application/vnd.github+json" }
-
-          # Try the portable/GitHub approach
-          $tgUrl = "https://github.com/tdesktop/Telegram/releases/download/v5.10.1/TPortable.zip"
-
-          # Fallback: use the official desktop installer
-          $tgSetupUrl = "https://telegram.org/dt/installer"
-          $tgSetupPath = "$env:TEMP\TelegramSetup.exe"
-
-          Write-Host "Downloading Telegram Desktop installer..."
+          $ErrorActionPreference = 'Stop'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          Invoke-WebRequest -Uri $tgSetupUrl -OutFile $tgSetupPath -UseBasicParsing
+
+          $setup = "$env:TEMP\TelegramSetup.exe"
+          $url   = "https://telegram.org/dt/installer"
+
+          Write-Host "Downloading Telegram Desktop..."
+          Invoke-WebRequest -Uri $url -OutFile $setup -UseBasicParsing `
+                            -MaximumRetryCount 3 -RetryIntervalSec 10
+
+          $size = (Get-Item $setup).Length
+          Write-Host "Downloaded $([math]::Round($size/1MB,1)) MB"
+
+          # Проверка PE
+          $magic = [System.Text.Encoding]::ASCII.GetString(
+            [System.IO.File]::ReadAllBytes($setup)[0..1])
+          if ($magic -ne 'MZ') {
+            Write-Error "TelegramSetup is not an executable (magic: '$magic')."
+            exit 1
+          }
 
           Write-Host "Installing Telegram Desktop..."
-          Start-Process -FilePath $tgSetupPath -ArgumentList "/S" -Wait -NoNewWindow
-          Remove-Item $tgSetupPath -Force -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $setup -ArgumentList "/S" -PassThru -Wait
+          Write-Host "Installer exit code: $($p.ExitCode)"
 
-          Write-Host "Telegram Desktop installed."
-
+      # ──────────────────────────────────────────────
+      # 8. Launch Telegram
+      # ──────────────────────────────────────────────
       - name: Launch Telegram
         shell: pwsh
         run: |
-          $tgPaths = @(
+          $paths = @(
             "$env:LOCALAPPDATA\Telegram Desktop\Telegram.exe",
             "C:\Program Files\Telegram Desktop\Telegram.exe"
           )
 
-          $tgExe = $null
-          foreach ($path in $tgPaths) {
-            if (Test-Path $path) { $tgExe = $path; break }
+          $exe = $null
+          foreach ($p in $paths) {
+            if (Test-Path $p) { $exe = $p; break }
           }
 
-          if ($tgExe) {
-            Write-Host "Starting Telegram from: $tgExe"
-            Start-Process -FilePath $tgExe -NoNewWindow
+          if ($exe) {
+            Write-Host "Telegram found: $exe"
+            echo "TELEGRAM_EXE=$exe" >> $env:GITHUB_ENV
+            Start-Process -FilePath $exe
+            Write-Host "Telegram launched."
           } else {
-            Write-Warning "Telegram.exe not found in common paths."
+            Write-Warning "Telegram.exe not found — установи вручную при RDP-подключении."
           }
 
       # ──────────────────────────────────────────────
-      # 7. Keep-alive loop
+      # 9. Keep-alive loop
       # ──────────────────────────────────────────────
       - name: Maintain Connection
         shell: pwsh
@@ -286,8 +311,8 @@ jobs:
 
           Write-Host "`n=== INSTALLED APPLICATIONS ==="
           Write-Host "Tailscale:  Connected"
-          Write-Host "GoLogin:    C:\Program Files\GoLogin\GoLogin.exe"
-          Write-Host "Telegram:   Telegram Desktop"
+          Write-Host "GoLogin:    $env:GOLLOGIN_EXE"
+          Write-Host "Telegram:   $env:TELEGRAM_EXE"
           Write-Host "============================`n"
 
           while ($true) {
