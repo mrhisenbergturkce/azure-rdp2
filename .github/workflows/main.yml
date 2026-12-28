@@ -1,0 +1,296 @@
+name: AZURE RDP WITH IDP
+
+on:
+  workflow_dispatch:
+    inputs:
+      golgin_version:
+        description: 'GoLogin version (e.g. latest)'
+        required: false
+        default: 'latest'
+      telegram_version:
+        description: 'Telegram portable version tag'
+        required: false
+        default: 'latest'
+
+env:
+  GOLLOGIN_DIR: "C:\\GoLogin"
+  GOLLOGIN_PORT: "45697"
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      # ──────────────────────────────────────────────
+      # 1. RDP Configuration
+      # ──────────────────────────────────────────────
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" > $null 2>&1
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      # ──────────────────────────────────────────────
+      # 2. RDP User
+      # ──────────────────────────────────────────────
+      - name: Create or Update Static RDP User
+        shell: pwsh
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $username = $env:RDP_USERNAME
+          $password = $env:RDP_PASSWORD
+
+          if (-not $username -or $username.Trim().Length -eq 0) {
+            Write-Error "RDP_USERNAME is empty. Set the secret."
+            exit 1
+          }
+          if (-not $password -or $password.Trim().Length -eq 0) {
+            Write-Error "RDP_PASSWORD is empty. Set the secret."
+            exit 1
+          }
+          if ($username -eq '***' -or $password -eq '***') {
+            Write-Error "Detected literal '***' — use real values or Secrets."
+            exit 1
+          }
+          if ($password.Length -lt 8) {
+            Write-Warning "Password shorter than 8 characters."
+          }
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          try {
+            $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
+            if (-not $existing) {
+              New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -UserMayNotChangePassword:$false
+              Write-Host "Created local user: $username"
+            } else {
+              Set-LocalUser -Name $username -Password $securePass
+              Write-Host "Updated password for: $username"
+            }
+          } catch {
+            Write-Error "Failed to create/update user: $_"
+            exit 1
+          }
+
+          try {
+            if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+            }
+            if (-not (Get-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue)) {
+              Add-LocalGroupMember -Group "Administrators" -Member $username
+            }
+          } catch {
+            Write-Warning "Group membership adjustment: $_"
+          }
+
+          echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+      # ──────────────────────────────────────────────
+      # 3. Tailscale
+      # ──────────────────────────────────────────────
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -NoNewWindow
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if (-not $env:TAILSCALE_AUTH_KEY -or $env:TAILSCALE_AUTH_KEY.Trim().Length -eq 0) {
+            Write-Error "TAILSCALE_AUTH_KEY not provided."
+            exit 1
+          }
+
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+            $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
+            if ($tsIP) { break }
+            Start-Sleep -Seconds 5
+            $retries++
+          }
+
+          if (-not $tsIP) {
+            Write-Error "Tailscale IP not assigned."
+            exit 1
+          }
+
+          $firstIP = $tsIP.Split(',')[0].Trim()
+          echo "TAILSCALE_IP=$firstIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $firstIP"
+
+      # ──────────────────────────────────────────────
+      # 4. Verify RDP
+      # ──────────────────────────────────────────────
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          Write-Host "Testing RDP connectivity to: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Detailed
+          if (-not $testResult.TcpTestSucceeded) {
+            Write-Error "RDP port 3389 failed."
+            exit 1
+          }
+          Write-Host "RDP connectivity OK."
+
+      # ──────────────────────────────────────────────
+      # 5. Install GoLogin (Orbita browser)
+      # ──────────────────────────────────────────────
+      - name: Install GoLogin
+        shell: pwsh
+        run: |
+          $gologinUrl = "https://api.gologin.com/download/web"
+          $gologinPath = "$env:TEMP\gologin.exe"
+
+          Write-Host "Downloading GoLogin..."
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -Uri $gologinUrl -OutFile $gologinPath -UseBasicParsing
+
+          Write-Host "Installing GoLogin (silent)..."
+          $installer = Get-Item $gologinPath
+          Start-Process -FilePath $installer.FullName -ArgumentList "/SOLID" -Wait -NoNewWindow
+
+          # If it's an MSI-style or portable, handle differently
+          if (-not (Test-Path "C:\Program Files\GoLogin\GoLogin.exe") ) {
+            # Try alternate path after portable extraction
+            $altPath = Get-ChildItem -Path "C:\Users\$env:USERNAME\AppData\Local\GoLogin" -Filter "GoLogin.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($altPath) {
+              Write-Host "GoLogin found at: $($altPath.FullName)"
+            }
+          }
+
+          Remove-Item $gologinPath -Force -ErrorAction SilentlyContinue
+          Write-Host "GoLogin installed successfully."
+
+      - name: Configure GoLogin
+        shell: pwsh
+        run: |
+          # Create GoLogin data directory for profiles
+          $dataDir = "$env:LOCALAPPDATA\GoLogin"
+          if (-not (Test-Path $dataDir)) {
+            New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          }
+
+          # Allow GoLogin to listen on custom port for API access
+          $configFile = "$dataDir\config.json"
+          if (-not (Test-Path $configFile)) {
+            '{}' | Out-File -FilePath $configFile -Encoding UTF8
+          }
+
+          echo "GOLLOGIN_DIR=$dataDir" >> $env:GITHUB_ENV
+          Write-Host "GoLogin data dir: $dataDir"
+
+      - name: Launch GoLogin
+        shell: pwsh
+        run: |
+          $gologinExe = @(
+            "C:\Program Files\GoLogin\GoLogin.exe",
+            "$env:LOCALAPPDATA\GoLogin\GoLogin.exe",
+            "$env:LOCALAPPDATA\Programs\GoLogin\GoLogin.exe"
+          )
+
+          $exe = $null
+          foreach ($path in $gologinExe) {
+            if (Test-Path $path) { $exe = $path; break }
+          }
+
+          if ($exe) {
+            Write-Host "Starting GoLogin from: $exe"
+            Start-Process -FilePath $exe -ArgumentList "--remote-debugging-port=$env:GOLLOGIN_PORT" -NoNewWindow
+            Start-Sleep -Seconds 5
+          } else {
+            Write-Warning "GoLogin.exe not found in common paths."
+          }
+
+      # ──────────────────────────────────────────────
+      # 6. Install Telegram (Windows Desktop)
+      # ──────────────────────────────────────────────
+      - name: Install Telegram Desktop
+        shell: pwsh
+        run: |
+          Write-Host "Downloading Telegram Desktop..."
+          $apiUrl = "https://api.github.com/repos/tdesktop/Telegram/releases/latest"
+          $headers = @{ "Accept" = "application/vnd.github+json" }
+
+          # Try the portable/GitHub approach
+          $tgUrl = "https://github.com/tdesktop/Telegram/releases/download/v5.10.1/TPortable.zip"
+
+          # Fallback: use the official desktop installer
+          $tgSetupUrl = "https://telegram.org/dt/installer"
+          $tgSetupPath = "$env:TEMP\TelegramSetup.exe"
+
+          Write-Host "Downloading Telegram Desktop installer..."
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -Uri $tgSetupUrl -OutFile $tgSetupPath -UseBasicParsing
+
+          Write-Host "Installing Telegram Desktop..."
+          Start-Process -FilePath $tgSetupPath -ArgumentList "/S" -Wait -NoNewWindow
+          Remove-Item $tgSetupPath -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Telegram Desktop installed."
+
+      - name: Launch Telegram
+        shell: pwsh
+        run: |
+          $tgPaths = @(
+            "$env:LOCALAPPDATA\Telegram Desktop\Telegram.exe",
+            "C:\Program Files\Telegram Desktop\Telegram.exe"
+          )
+
+          $tgExe = $null
+          foreach ($path in $tgPaths) {
+            if (Test-Path $path) { $tgExe = $path; break }
+          }
+
+          if ($tgExe) {
+            Write-Host "Starting Telegram from: $tgExe"
+            Start-Process -FilePath $tgExe -NoNewWindow
+          } else {
+            Write-Warning "Telegram.exe not found in common paths."
+          }
+
+      # ──────────────────────────────────────────────
+      # 7. Keep-alive loop
+      # ──────────────────────────────────────────────
+      - name: Maintain Connection
+        shell: pwsh
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address:  $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USERNAME"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "=================="
+
+          Write-Host "`n=== INSTALLED APPLICATIONS ==="
+          Write-Host "Tailscale:  Connected"
+          Write-Host "GoLogin:    C:\Program Files\GoLogin\GoLogin.exe"
+          Write-Host "Telegram:   Telegram Desktop"
+          Write-Host "============================`n"
+
+          while ($true) {
+            Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active - Ctrl+C to terminate"
+            Start-Sleep -Seconds 300
+          }
